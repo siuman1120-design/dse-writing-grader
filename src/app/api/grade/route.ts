@@ -2,13 +2,16 @@ import { NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
 import {
   DEFAULT_GEMINI_MODEL,
+  type ParagraphFeedback,
   type RoastLevel,
+  type SentenceHighlight,
   type WritingGradeReport,
 } from "@/types/writing";
 import {
   buildGradingSystemPrompt,
   buildGradingUserPrompt,
 } from "@/lib/prompt";
+import { CORE_GRADING_SCHEMA } from "@/lib/schemas";
 
 export const maxDuration = 60;
 
@@ -28,29 +31,51 @@ interface GradeRequestBody {
   model?: string;
 }
 
-function extractJsonText(raw: string): string {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced?.[1]) return fenced[1].trim();
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
-  }
-  return trimmed;
+interface CoreGradingOutput {
+  essayTitle?: string;
+  textType?: string;
+  ocrText?: string;
+  overall?: {
+    estimatedLevel?: string;
+    headline?: string;
+    roastSummary?: string;
+  };
+  scores?: {
+    content?: { score?: number; summary?: string; strengths?: string[]; weaknesses?: string[] };
+    language?: { score?: number; summary?: string; strengths?: string[]; weaknesses?: string[] };
+    organization?: { score?: number; summary?: string; strengths?: string[]; weaknesses?: string[] };
+  };
+  highlights?: SentenceHighlight[];
+  paragraphFeedback?: ParagraphFeedback[];
 }
 
 function safeParseJson<T>(raw: string): T | null {
-  const candidate = extractJsonText(raw);
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced?.[1]?.trim() || trimmed;
   try {
     return JSON.parse(candidate) as T;
   } catch {
-    try {
-      return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1")) as T;
-    } catch {
-      return null;
+    const first = candidate.indexOf("{");
+    const last = candidate.lastIndexOf("}");
+    if (first !== -1 && last > first) {
+      const sliced = candidate.slice(first, last + 1).replace(/,\s*([}\]])/g, "$1");
+      try {
+        return JSON.parse(sliced) as T;
+      } catch {
+        return null;
+      }
     }
+    return null;
   }
+}
+
+function normalizeScore(raw: unknown, hasContent: boolean): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return hasContent ? 3 : 0;
+  const rounded = Math.round(n);
+  if (rounded <= 0 && hasContent) return 1;
+  return Math.max(0, Math.min(7, rounded));
 }
 
 function estimateLevel(total: number): string {
@@ -134,16 +159,15 @@ export async function POST(req: Request) {
       }
     }
 
-    // Step 1 only: Fast CLO grading + highlights + Cantonese feedback + Top 3 Grammar.
-    // Google Search current-affairs examples are fetched separately via /api/search-examples
-    // so this route never hits Vercel's HTTP 504 timeout.
-    // Note: Gemini 3.5+ and Gemini 4 models deprecated temperature/top_p/top_k.
+    // Strict responseSchema guarantees exact CLO keys on BOTH gemini-4-hydrogen & gemini-3.5-flash-lite
+    // and keeps output tokens small so Vercel never hits HTTP 504.
     const gradingResponse = await ai.models.generateContent({
       model,
       contents,
       config: {
         systemInstruction: buildGradingSystemPrompt(roastLevel),
         responseMimeType: "application/json",
+        responseSchema: CORE_GRADING_SCHEMA,
       },
     });
 
@@ -155,39 +179,40 @@ export async function POST(req: Request) {
       );
     }
 
-    const parsed = safeParseJson<Partial<WritingGradeReport>>(rawText);
+    const parsed = safeParseJson<CoreGradingOutput>(rawText);
     if (!parsed) {
       return NextResponse.json(
         {
           error:
-            "AI 回傳嘅評分格式有少少亂（JSON 解析失敗），請再撳一次「批改」或切換去 gemini-3.5-flash-lite。",
+            "AI 回傳格式解析失敗，請再撳一次「批改」或切換模型。",
         },
         { status: 502 }
       );
     }
 
-    const finalEssayText = parsed.essayText?.trim() || essayTextInput;
+    const finalEssayText = essayTextInput || parsed.ocrText?.trim() || "";
+    const hasReadableEssay = finalEssayText.replace(/\s+/g, "").length >= 10;
     const computedWordCount = finalEssayText
       ? finalEssayText.split(/\s+/).filter(Boolean).length
       : 0;
 
-    const cScore = Math.max(0, Math.min(7, Number(parsed.scores?.content?.score ?? 0)));
-    const lScore = Math.max(0, Math.min(7, Number(parsed.scores?.language?.score ?? 0)));
-    const oScore = Math.max(0, Math.min(7, Number(parsed.scores?.organization?.score ?? 0)));
+    const cScore = normalizeScore(parsed.scores?.content?.score, hasReadableEssay);
+    const lScore = normalizeScore(parsed.scores?.language?.score, hasReadableEssay);
+    const oScore = normalizeScore(parsed.scores?.organization?.score, hasReadableEssay);
     const total = cScore + lScore + oScore;
 
     const report: WritingGradeReport = {
       essayTitle: parsed.essayTitle || "DSE Paper 2 Writing",
       textType: parsed.textType || textType,
-      wordCount: parsed.wordCount || computedWordCount,
+      wordCount: computedWordCount,
       targetWords,
       roastLevel,
-      ocrUsed: Boolean(parsed.ocrUsed || (images.length > 0 && !essayTextInput)),
+      ocrUsed: Boolean(images.length > 0 && !essayTextInput),
       essayText: finalEssayText,
       overall: {
         total,
         max: 21,
-        estimatedLevel: parsed.overall?.estimatedLevel || estimateLevel(total),
+        estimatedLevel: estimateLevel(total),
         headline: parsed.overall?.headline || "紅筆阿Sir 已經改完你篇文啦！",
         roastSummary: parsed.overall?.roastSummary || "",
       },
@@ -221,8 +246,8 @@ export async function POST(req: Request) {
       paragraphFeedback: Array.isArray(parsed.paragraphFeedback)
         ? parsed.paragraphFeedback
         : [],
-      top3Grammar: Array.isArray(parsed.top3Grammar) ? parsed.top3Grammar.slice(0, 3) : [],
-      modelParagraphRewrite: parsed.modelParagraphRewrite || {
+      top3Grammar: [],
+      modelParagraphRewrite: {
         targetParagraphIndex: 0,
         originalText: finalEssayText.split(/\n\s*\n/)[0] || "",
         upgradedText: "",

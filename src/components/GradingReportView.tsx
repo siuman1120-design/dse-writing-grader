@@ -2,11 +2,13 @@
 
 import { useState } from "react";
 import {
+  AlertCircle,
   BookOpenCheck,
   Check,
   Copy,
   Eye,
   Globe,
+  Loader2,
   Printer,
   RotateCcw,
   Sparkles,
@@ -21,6 +23,8 @@ interface GradingReportViewProps {
   apiKey: string;
   model: string;
   isDemo: boolean;
+  grammarLoading?: boolean;
+  grammarError?: string;
   onReset: () => void;
 }
 
@@ -31,6 +35,8 @@ export function GradingReportView({
   apiKey,
   model,
   isDemo,
+  grammarLoading = false,
+  grammarError = "",
   onReset,
 }: GradingReportViewProps) {
   const [activeTab, setActiveTab] = useState<ReportTab>("highlights");
@@ -196,53 +202,76 @@ export function GradingReportView({
         />
       )}
 
-      {activeTab === "grammar" && (
-        <GrammarCoachView
-          top3Grammar={report.top3Grammar}
-          roastLevel={report.roastLevel}
-          apiKey={apiKey}
-          model={model}
-          isDemo={isDemo}
-        />
-      )}
-
-      {activeTab === "model" && (
-        <div className="paper-card model-rewrite-card">
-          <div className="section-toolbar">
+      {activeTab === "grammar" &&
+        (grammarLoading && report.top3Grammar.length === 0 ? (
+          <div className="paper-card" style={{ display: "flex", alignItems: "center", gap: 10, padding: 24 }}>
+            <Loader2 size={20} className="spin" color="var(--red-pen)" />
             <div>
-              <h3 className="section-title">
-                <Sparkles size={18} color="var(--red-pen)" />
-                Level 5** 段落升級示範（第 {report.modelParagraphRewrite.targetParagraphIndex + 1} 段）
-              </h3>
-              <p className="section-subtitle">
-                睇下紅筆阿Sir 點將你最弱嗰段重新拋光成考評局讚賞嘅高分寫法！
-              </p>
+              <strong>阿Sir 緊趕工寫緊你嘅「Top 3 Grammar 急救包 + 互動重寫練習」…</strong>
+              <p className="card-subtitle">可以先睇「病句高亮」同「Idea + 時事例子」，好快自動彈出！</p>
             </div>
           </div>
+        ) : grammarError && report.top3Grammar.length === 0 ? (
+          <div className="paper-card inline-error" style={{ padding: 18 }}>
+            <AlertCircle size={18} />
+            <span>{grammarError}</span>
+          </div>
+        ) : (
+          <GrammarCoachView
+            top3Grammar={report.top3Grammar}
+            roastLevel={report.roastLevel}
+            apiKey={apiKey}
+            model={model}
+            isDemo={isDemo}
+          />
+        ))}
 
-          <div className="model-compare-grid">
-            <div className="model-col model-col-orig">
-              <span className="model-col-label">原本段落</span>
-              <p>{report.modelParagraphRewrite.originalText}</p>
-            </div>
-            <div className="model-col model-col-upgraded">
-              <span className="model-col-label">Level 5** 示範版</span>
-              <p>{report.modelParagraphRewrite.upgradedText}</p>
+      {activeTab === "model" &&
+        (grammarLoading && !report.modelParagraphRewrite.upgradedText ? (
+          <div className="paper-card" style={{ display: "flex", alignItems: "center", gap: 10, padding: 24 }}>
+            <Loader2 size={20} className="spin" color="var(--red-pen)" />
+            <div>
+              <strong>阿Sir 緊示範緊將你最弱嗰段改寫上 Level 5**…</strong>
+              <p className="card-subtitle">幾秒後自動顯示！</p>
             </div>
           </div>
-
-          {report.modelParagraphRewrite.keyUpgrades?.length > 0 && (
-            <div className="upgrades-list-box">
-              <h4>點解呢段可以升到 5**？</h4>
-              <ul>
-                {report.modelParagraphRewrite.keyUpgrades.map((u, idx) => (
-                  <li key={idx}>{u}</li>
-                ))}
-              </ul>
+        ) : (
+          <div className="paper-card model-rewrite-card">
+            <div className="section-toolbar">
+              <div>
+                <h3 className="section-title">
+                  <Sparkles size={18} color="var(--red-pen)" />
+                  Level 5** 段落升級示範（第 {report.modelParagraphRewrite.targetParagraphIndex + 1} 段）
+                </h3>
+                <p className="section-subtitle">
+                  睇下紅筆阿Sir 點將你最弱嗰段重新拋光成考評局讚賞嘅高分寫法！
+                </p>
+              </div>
             </div>
-          )}
-        </div>
-      )}
+
+            <div className="model-compare-grid">
+              <div className="model-col model-col-orig">
+                <span className="model-col-label">原本段落</span>
+                <p>{report.modelParagraphRewrite.originalText}</p>
+              </div>
+              <div className="model-col model-col-upgraded">
+                <span className="model-col-label">Level 5** 示範版</span>
+                <p>{report.modelParagraphRewrite.upgradedText || "暫未產生示範段落。"}</p>
+              </div>
+            </div>
+
+            {report.modelParagraphRewrite.keyUpgrades?.length > 0 && (
+              <div className="upgrades-list-box">
+                <h4>點解呢段可以升到 5**？</h4>
+                <ul>
+                  {report.modelParagraphRewrite.keyUpgrades.map((u, idx) => (
+                    <li key={idx}>{u}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        ))}
     </div>
   );
 }

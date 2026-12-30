@@ -54,6 +54,8 @@ export default function HomePage() {
   const [error, setError] = useState("");
   const [report, setReport] = useState<WritingGradeReport | null>(null);
   const [isDemo, setIsDemo] = useState(false);
+  const [grammarLoading, setGrammarLoading] = useState(false);
+  const [grammarError, setGrammarError] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -209,15 +211,62 @@ export default function HomePage() {
           searchQuery: p.searchQuery!,
         }));
 
-      if (enableWebSearch && targets.length > 0) {
-        setReport({
-          ...initialReport,
-          webSearchPowered: false,
-          webSearchNote: "正在背景即時上 Google Search 搜尋相關時事例子配搭你嘅段落…",
-        });
-        setIsDemo(false);
+      setReport({
+        ...initialReport,
+        webSearchPowered: false,
+        webSearchNote:
+          enableWebSearch && targets.length > 0
+            ? "正在背景即時上 Google Search 搜尋相關時事例子配搭你嘅段落…"
+            : undefined,
+      });
+      setIsDemo(false);
+      setGrammarLoading(true);
+      setGrammarError("");
 
-        // Background enrichment: never blocks or times out the core grading report
+      // Parallel background call #1: Top 3 Grammar Coach + Level 5** paragraph rewrite
+      fetch("/api/grammar-coach", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          essayText: initialReport.essayText,
+          highlights: initialReport.highlights,
+          roastLevel,
+          apiKey: apiKey.trim() || undefined,
+          model,
+        }),
+      })
+        .then((gr) =>
+          safeFetchJson<{
+            top3Grammar?: WritingGradeReport["top3Grammar"];
+            modelParagraphRewrite?: WritingGradeReport["modelParagraphRewrite"] | null;
+            error?: string;
+          }>(gr)
+        )
+        .then((grammarData) => {
+          if (grammarData.error) {
+            setGrammarError(grammarData.error);
+          }
+          setReport((prev) => {
+            if (!prev || prev.essayText !== initialReport.essayText) return prev;
+            return {
+              ...prev,
+              top3Grammar: grammarData.top3Grammar ?? prev.top3Grammar,
+              modelParagraphRewrite:
+                grammarData.modelParagraphRewrite || prev.modelParagraphRewrite,
+            };
+          });
+        })
+        .catch((gErr) => {
+          setGrammarError(
+            gErr instanceof Error ? gErr.message : "產生 Grammar 教學包逾時，請稍後再試。"
+          );
+        })
+        .finally(() => {
+          setGrammarLoading(false);
+        });
+
+      // Parallel background call #2: Real-time Google Search current-affairs examples
+      if (enableWebSearch && targets.length > 0) {
         fetch("/api/search-examples", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -278,9 +327,6 @@ export default function HomePage() {
               };
             });
           });
-      } else {
-        setReport(initialReport);
-        setIsDemo(false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "批改時發生未知錯誤。");
@@ -571,6 +617,8 @@ export default function HomePage() {
                 apiKey={apiKey}
                 model={model}
                 isDemo={isDemo}
+                grammarLoading={grammarLoading}
+                grammarError={grammarError}
                 onReset={handleResetToEditor}
               />
             ) : (

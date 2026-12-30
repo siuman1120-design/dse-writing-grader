@@ -190,16 +190,98 @@ export default function HomePage() {
           roastLevel,
           apiKey: apiKey.trim() || undefined,
           model,
-          enableWebSearch,
         }),
       });
 
       const data = await safeFetchJson<{ report?: WritingGradeReport; error?: string }>(res);
-      if (!res.ok) {
+      if (!res.ok || !data.report) {
         throw new Error(data.error || "批改失敗，請檢查 API Key 或網絡。");
       }
-      setReport(data.report as WritingGradeReport);
-      setIsDemo(false);
+
+      const initialReport = data.report;
+      const targets = initialReport.paragraphFeedback
+        .filter((p) => p.searchQuery?.trim())
+        .slice(0, 3)
+        .map((p) => ({
+          paragraphIndex: p.paragraphIndex,
+          role: p.role,
+          ideaRoast: p.ideaRoast,
+          searchQuery: p.searchQuery!,
+        }));
+
+      if (enableWebSearch && targets.length > 0) {
+        setReport({
+          ...initialReport,
+          webSearchPowered: false,
+          webSearchNote: "正在背景即時上 Google Search 搜尋相關時事例子配搭你嘅段落…",
+        });
+        setIsDemo(false);
+
+        // Background enrichment: never blocks or times out the core grading report
+        fetch("/api/search-examples", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            essayTitle: initialReport.essayTitle,
+            paragraphs: targets,
+            apiKey: apiKey.trim() || undefined,
+            model,
+          }),
+        })
+          .then((sr) =>
+            safeFetchJson<{
+              examples?: Array<{
+                paragraphIndex: number;
+                headline: string;
+                summary: string;
+                englishSentence: string;
+                howToConnect: string;
+                sources: { title: string; url: string }[];
+              }>;
+              note?: string;
+            }>(sr)
+          )
+          .then((searchData) => {
+            const examples = searchData.examples ?? [];
+            setReport((prev) => {
+              if (!prev || prev.essayText !== initialReport.essayText) return prev;
+              const nextParagraphs = prev.paragraphFeedback.map((p) => {
+                const match = examples.find((ex) => ex.paragraphIndex === p.paragraphIndex);
+                if (!match) return p;
+                return {
+                  ...p,
+                  currentAffairs: {
+                    headline: match.headline,
+                    summary: match.summary,
+                    englishSentence: match.englishSentence,
+                    howToConnect: match.howToConnect,
+                    sources: match.sources ?? [],
+                  },
+                };
+              });
+              return {
+                ...prev,
+                paragraphFeedback: nextParagraphs,
+                webSearchPowered: examples.length > 0,
+                webSearchNote: searchData.note,
+              };
+            });
+          })
+          .catch(() => {
+            setReport((prev) => {
+              if (!prev || prev.essayText !== initialReport.essayText) return prev;
+              return {
+                ...prev,
+                webSearchPowered: false,
+                webSearchNote:
+                  "即時 Google Search 聯網搜尋逾時，但完整 DSE 批改報告已準備好！",
+              };
+            });
+          });
+      } else {
+        setReport(initialReport);
+        setIsDemo(false);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "批改時發生未知錯誤。");
     } finally {

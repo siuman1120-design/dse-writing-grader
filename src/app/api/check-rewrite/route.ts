@@ -98,7 +98,6 @@ export async function POST(req: Request) {
       config: {
         systemInstruction: buildRewriteCheckPrompt(body.roastLevel || "medium"),
         responseMimeType: "application/json",
-        temperature: 0.3,
       },
     });
 

@@ -2,13 +2,10 @@ import { NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
 import {
   DEFAULT_GEMINI_MODEL,
-  type CurrentAffairsExample,
   type RoastLevel,
-  type SearchSource,
   type WritingGradeReport,
 } from "@/types/writing";
 import {
-  buildCurrentAffairsSearchPrompt,
   buildGradingSystemPrompt,
   buildGradingUserPrompt,
 } from "@/lib/prompt";
@@ -29,7 +26,6 @@ interface GradeRequestBody {
   roastLevel?: RoastLevel;
   apiKey?: string;
   model?: string;
-  enableWebSearch?: boolean;
 }
 
 function extractJsonText(raw: string): string {
@@ -38,15 +34,6 @@ function extractJsonText(raw: string): string {
   if (fenced?.[1]) return fenced[1].trim();
   const firstBrace = trimmed.indexOf("{");
   const lastBrace = trimmed.lastIndexOf("}");
-  const firstBracket = trimmed.indexOf("[");
-  const lastBracket = trimmed.lastIndexOf("]");
-  if (
-    firstBracket !== -1 &&
-    (firstBrace === -1 || firstBracket < firstBrace) &&
-    lastBracket > firstBracket
-  ) {
-    return trimmed.slice(firstBracket, lastBracket + 1);
-  }
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     return trimmed.slice(firstBrace, lastBrace + 1);
   }
@@ -58,30 +45,12 @@ function safeParseJson<T>(raw: string): T | null {
   try {
     return JSON.parse(candidate) as T;
   } catch {
-    // Try cleaning trailing commas common in LLM JSON output
     try {
-      const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
-      return JSON.parse(cleaned) as T;
+      return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1")) as T;
     } catch {
       return null;
     }
   }
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("TIMEOUT")), ms);
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
 }
 
 function estimateLevel(total: number): string {
@@ -92,31 +61,6 @@ function estimateLevel(total: number): string {
   if (total >= 9) return "Level 3";
   if (total >= 6) return "Level 2";
   return "Level 1";
-}
-
-function extractGroundingSources(response: unknown): SearchSource[] {
-  const res = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        groundingChunks?: Array<{
-          web?: { uri?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const chunks = res?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-  const seen = new Set<string>();
-  const sources: SearchSource[] = [];
-  for (const chunk of chunks) {
-    const uri = chunk?.web?.uri?.trim();
-    if (!uri || seen.has(uri)) continue;
-    seen.add(uri);
-    sources.push({
-      url: uri,
-      title: chunk?.web?.title?.trim() || uri,
-    });
-  }
-  return sources;
 }
 
 export async function POST(req: Request) {
@@ -132,7 +76,6 @@ export async function POST(req: Request) {
     }
 
     const apiKey = body.apiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
-
     if (!apiKey) {
       return NextResponse.json(
         {
@@ -159,7 +102,6 @@ export async function POST(req: Request) {
     const targetWords = Number(body.targetWords) || 350;
     const essayTextInput = body.essayText?.trim() || "";
     const images = Array.isArray(body.images) ? body.images : [];
-    const enableWebSearch = body.enableWebSearch !== false;
 
     if (!essayTextInput && images.length === 0) {
       return NextResponse.json(
@@ -192,13 +134,16 @@ export async function POST(req: Request) {
       }
     }
 
+    // Step 1 only: Fast CLO grading + highlights + Cantonese feedback + Top 3 Grammar.
+    // Google Search current-affairs examples are fetched separately via /api/search-examples
+    // so this route never hits Vercel's HTTP 504 timeout.
+    // Note: Gemini 3.5+ and Gemini 4 models deprecated temperature/top_p/top_k.
     const gradingResponse = await ai.models.generateContent({
       model,
       contents,
       config: {
         systemInstruction: buildGradingSystemPrompt(roastLevel),
         responseMimeType: "application/json",
-        temperature: 0.4,
       },
     });
 
@@ -215,7 +160,7 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           error:
-            "AI 回傳嘅評分格式有少少亂（JSON 解析失敗），請再撳一次「批改」或切換去 gemini-4-hydrogen / gemini-3.5-flash-lite。",
+            "AI 回傳嘅評分格式有少少亂（JSON 解析失敗），請再撳一次「批改」或切換去 gemini-3.5-flash-lite。",
         },
         { status: 502 }
       );
@@ -284,76 +229,8 @@ export async function POST(req: Request) {
         keyUpgrades: [],
       },
       webSearchPowered: false,
+      webSearchNote: undefined,
     };
-
-    // Step 2: Real-time Google Search grounding with strict 15s timeout guard
-    // so Vercel never returns a plain-text/HTML 504 timeout page.
-    const paragraphsNeedingSearch = report.paragraphFeedback
-      .filter((p) => p.searchQuery && p.searchQuery.trim().length > 2)
-      .slice(0, 3)
-      .map((p) => ({
-        paragraphIndex: p.paragraphIndex,
-        role: p.role,
-        ideaRoast: p.ideaRoast,
-        searchQuery: p.searchQuery!,
-      }));
-
-    if (enableWebSearch && paragraphsNeedingSearch.length > 0) {
-      try {
-        const searchPrompt = buildCurrentAffairsSearchPrompt({
-          essayTitle: report.essayTitle,
-          paragraphs: paragraphsNeedingSearch,
-        });
-
-        const searchResponse = await withTimeout(
-          ai.models.generateContent({
-            model,
-            contents: searchPrompt,
-            config: {
-              tools: [{ googleSearch: {} }],
-              temperature: 0.2,
-            },
-          }),
-          15000
-        );
-
-        const searchSources = extractGroundingSources(searchResponse);
-        const searchRaw = searchResponse.text ?? "";
-        const examples = safeParseJson<
-          Array<CurrentAffairsExample & { paragraphIndex: number }>
-        >(searchRaw);
-
-        if (Array.isArray(examples) && examples.length > 0) {
-          for (const ex of examples) {
-            const target = report.paragraphFeedback.find(
-              (p) => p.paragraphIndex === ex.paragraphIndex
-            );
-            if (target) {
-              target.currentAffairs = {
-                headline: ex.headline,
-                summary: ex.summary,
-                englishSentence: ex.englishSentence,
-                howToConnect: ex.howToConnect,
-                sources:
-                  Array.isArray(ex.sources) && ex.sources.length > 0
-                    ? ex.sources
-                    : searchSources.slice(0, 2),
-              };
-            }
-          }
-          report.webSearchPowered = true;
-          report.webSearchNote =
-            searchSources.length > 0
-              ? `已透過 Google Search 即時搜尋 ${searchSources.length} 個真實來源`
-              : "已透過 Google Search 聯網檢索相關時事例子";
-        }
-      } catch (searchErr) {
-        console.warn("Google Search grounding skipped:", searchErr);
-        report.webSearchPowered = false;
-        report.webSearchNote =
-          "即時 Google Search 聯網搜尋逾時或受模型額度限制，已優先為你顯示完整 DSE 批改報告！";
-      }
-    }
 
     return NextResponse.json({ report });
   } catch (err) {

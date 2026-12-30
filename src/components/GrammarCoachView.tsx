@@ -17,6 +17,7 @@ import type {
   RoastLevel,
   UrgentGrammarPoint,
 } from "@/types/writing";
+import { safeFetchJson } from "@/lib/safeFetchJson";
 
 interface GrammarCoachViewProps {
   top3Grammar: UrgentGrammarPoint[];
@@ -67,7 +68,7 @@ export function GrammarCoachView({
           isDemo,
         }),
       });
-      const data = await res.json();
+      const data = await safeFetchJson<{ result?: RewriteCheckResult; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || "驗收失敗，請再試一次。");
       }

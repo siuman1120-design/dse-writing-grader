@@ -40,13 +40,48 @@ function extractJsonText(raw: string): string {
   const lastBrace = trimmed.lastIndexOf("}");
   const firstBracket = trimmed.indexOf("[");
   const lastBracket = trimmed.lastIndexOf("]");
-  if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace) && lastBracket > firstBracket) {
+  if (
+    firstBracket !== -1 &&
+    (firstBrace === -1 || firstBracket < firstBrace) &&
+    lastBracket > firstBracket
+  ) {
     return trimmed.slice(firstBracket, lastBracket + 1);
   }
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     return trimmed.slice(firstBrace, lastBrace + 1);
   }
   return trimmed;
+}
+
+function safeParseJson<T>(raw: string): T | null {
+  const candidate = extractJsonText(raw);
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    // Try cleaning trailing commas common in LLM JSON output
+    try {
+      const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+      return JSON.parse(cleaned) as T;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("TIMEOUT")), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 function estimateLevel(total: number): string {
@@ -86,7 +121,16 @@ function extractGroundingSources(response: unknown): SearchSource[] {
 
 export async function POST(req: Request) {
   try {
-    const body = (await req.json()) as GradeRequestBody;
+    let body: GradeRequestBody;
+    try {
+      body = (await req.json()) as GradeRequestBody;
+    } catch {
+      return NextResponse.json(
+        { error: "請求格式錯誤或檔案太大（Vercel 上限 4.5 MB），請壓縮相片後再試。" },
+        { status: 400 }
+      );
+    }
+
     const apiKey = body.apiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
 
     if (!apiKey) {
@@ -99,8 +143,17 @@ export async function POST(req: Request) {
       );
     }
 
-    const model =
+    const requestedModel =
       body.model?.trim() || process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+    const DEPRECATED_MODELS = new Set([
+      "gemini-2.5-flash",
+      "gemini-2.5-pro",
+      "gemini-3.5-flash",
+    ]);
+    const model = DEPRECATED_MODELS.has(requestedModel)
+      ? DEFAULT_GEMINI_MODEL
+      : requestedModel;
+
     const roastLevel: RoastLevel = body.roastLevel || "medium";
     const textType = body.textType || "Argumentative Essay（議論文）";
     const targetWords = Number(body.targetWords) || 350;
@@ -151,10 +204,23 @@ export async function POST(req: Request) {
 
     const rawText = gradingResponse.text ?? "";
     if (!rawText.trim()) {
-      throw new Error("Gemini 冇回傳內容，請稍後再試或檢查 API Key 額度。");
+      return NextResponse.json(
+        { error: "Gemini 冇回傳內容，請稍後再試或喺「設定」切換模型。" },
+        { status: 502 }
+      );
     }
 
-    const parsed = JSON.parse(extractJsonText(rawText)) as Partial<WritingGradeReport>;
+    const parsed = safeParseJson<Partial<WritingGradeReport>>(rawText);
+    if (!parsed) {
+      return NextResponse.json(
+        {
+          error:
+            "AI 回傳嘅評分格式有少少亂（JSON 解析失敗），請再撳一次「批改」或切換去 gemini-4-hydrogen / gemini-3.5-flash-lite。",
+        },
+        { status: 502 }
+      );
+    }
+
     const finalEssayText = parsed.essayText?.trim() || essayTextInput;
     const computedWordCount = finalEssayText
       ? finalEssayText.split(/\s+/).filter(Boolean).length
@@ -220,7 +286,8 @@ export async function POST(req: Request) {
       webSearchPowered: false,
     };
 
-    // Step 2: Real-time Google Search grounding for paragraph-specific current affairs examples
+    // Step 2: Real-time Google Search grounding with strict 15s timeout guard
+    // so Vercel never returns a plain-text/HTML 504 timeout page.
     const paragraphsNeedingSearch = report.paragraphFeedback
       .filter((p) => p.searchQuery && p.searchQuery.trim().length > 2)
       .slice(0, 3)
@@ -238,21 +305,23 @@ export async function POST(req: Request) {
           paragraphs: paragraphsNeedingSearch,
         });
 
-        const searchResponse = await ai.models.generateContent({
-          model,
-          contents: searchPrompt,
-          config: {
-            tools: [{ googleSearch: {} }],
-            temperature: 0.2,
-          },
-        });
+        const searchResponse = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: searchPrompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+              temperature: 0.2,
+            },
+          }),
+          15000
+        );
 
         const searchSources = extractGroundingSources(searchResponse);
         const searchRaw = searchResponse.text ?? "";
-        const searchJson = extractJsonText(searchRaw);
-        const examples = JSON.parse(searchJson) as Array<
-          CurrentAffairsExample & { paragraphIndex: number }
-        >;
+        const examples = safeParseJson<
+          Array<CurrentAffairsExample & { paragraphIndex: number }>
+        >(searchRaw);
 
         if (Array.isArray(examples) && examples.length > 0) {
           for (const ex of examples) {
@@ -282,17 +351,46 @@ export async function POST(req: Request) {
         console.warn("Google Search grounding skipped:", searchErr);
         report.webSearchPowered = false;
         report.webSearchNote =
-          "今次所選模型未能完成即時 Google Search 聯網搜尋（可能免費額度限制），但完整批改報告已準備好！";
+          "即時 Google Search 聯網搜尋逾時或受模型額度限制，已優先為你顯示完整 DSE 批改報告！";
       }
     }
 
     return NextResponse.json({ report });
   } catch (err) {
     console.error("Grade API error:", err);
-    const message =
-      err instanceof Error
-        ? err.message
-        : "批改時發生未知錯誤，請檢查 API Key 或網絡連線。";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const lower = rawMsg.toLowerCase();
+
+    if (lower.includes("429") || lower.includes("quota") || lower.includes("rate limit")) {
+      return NextResponse.json(
+        {
+          error:
+            "呢個模型暫時超過免費額度上限，建議喺右上角「設定」轉用免費額度最高嘅 gemini-3.5-flash-lite，或者等一分鐘再試。",
+        },
+        { status: 429 }
+      );
+    }
+
+    if (lower.includes("404") || lower.includes("not found") || lower.includes("deprecated")) {
+      return NextResponse.json(
+        {
+          error:
+            "所選模型已下架或唔存在，請喺右上角「設定」改選最新免費模型 gemini-4-hydrogen 或 gemini-3.5-flash-lite。",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (lower.includes("api_key_invalid") || lower.includes("api key not valid")) {
+      return NextResponse.json(
+        { error: "GEMINI_API_KEY 無效，請檢查右上角「設定」入面條 Key 有冇貼漏字。" },
+        { status: 401 }
+      );
+    }
+
+    return NextResponse.json(
+      { error: rawMsg || "批改時發生未知錯誤，請檢查 API Key 或網絡連線。" },
+      { status: 500 }
+    );
   }
 }

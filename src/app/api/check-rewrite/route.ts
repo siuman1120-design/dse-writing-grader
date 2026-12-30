@@ -29,9 +29,31 @@ function extractJsonObject(raw: string): string {
   return trimmed;
 }
 
+function safeParseJson<T>(raw: string): T | null {
+  const candidate = extractJsonObject(raw);
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    try {
+      return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1")) as T;
+    } catch {
+      return null;
+    }
+  }
+}
+
 export async function POST(req: Request) {
   try {
-    const body = (await req.json()) as RewriteRequestBody;
+    let body: RewriteRequestBody;
+    try {
+      body = (await req.json()) as RewriteRequestBody;
+    } catch {
+      return NextResponse.json(
+        { error: "請求格式錯誤，請重新輸入再試。" },
+        { status: 400 }
+      );
+    }
+
     const studentRewrite = body.studentRewrite?.trim() || "";
 
     if (!studentRewrite) {
@@ -48,11 +70,23 @@ export async function POST(req: Request) {
         body.originalBroken,
         body.modelAnswer
       );
-      return NextResponse.json({ result: demoResult, demoMode: !apiKey || Boolean(body.isDemo) });
+      return NextResponse.json({
+        result: demoResult,
+        demoMode: !apiKey || Boolean(body.isDemo),
+      });
     }
 
-    const model =
+    const requestedModel =
       body.model?.trim() || process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+    const DEPRECATED_MODELS = new Set([
+      "gemini-2.5-flash",
+      "gemini-2.5-pro",
+      "gemini-3.5-flash",
+    ]);
+    const model = DEPRECATED_MODELS.has(requestedModel)
+      ? DEFAULT_GEMINI_MODEL
+      : requestedModel;
+
     const ai = new GoogleGenAI({ apiKey });
 
     const response = await ai.models.generateContent({
@@ -68,9 +102,13 @@ export async function POST(req: Request) {
       },
     });
 
-    const parsed = JSON.parse(
-      extractJsonObject(response.text ?? "{}")
-    ) as RewriteCheckResult;
+    const parsed = safeParseJson<RewriteCheckResult>(response.text ?? "");
+    if (!parsed) {
+      return NextResponse.json(
+        { error: "AI 回傳格式有問題，請再撳一次「交俾阿Sir 驗收」。" },
+        { status: 502 }
+      );
+    }
 
     return NextResponse.json({
       result: {

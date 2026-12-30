@@ -24,9 +24,9 @@ export const PRESET_GEMINI_MODELS: ModelPreset[] = [
     labelEn: "gemini-3.5-flash-lite (High Free Quota · Fast)",
   },
   {
-    id: "gemini-2.5-flash",
-    labelZh: "gemini-2.5-flash（穩定版 · 支援搜尋）",
-    labelEn: "gemini-2.5-flash (Stable · Web Search)",
+    id: "gemini-3.8-flash",
+    labelZh: "gemini-3.8-flash（平衡版 · 支援搜尋）",
+    labelEn: "gemini-3.8-flash (Balanced · Web Search)",
   },
 ];
 

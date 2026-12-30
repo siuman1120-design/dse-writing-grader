@@ -26,6 +26,7 @@ import {
   stripDataUrlPrefix,
   type UploadedImage,
 } from "@/lib/imageUtils";
+import { safeFetchJson } from "@/lib/safeFetchJson";
 import { RoastLevelSelector } from "@/components/RoastLevelSelector";
 import { SettingsModal } from "@/components/SettingsModal";
 import { GradingReportView } from "@/components/GradingReportView";
@@ -75,7 +76,7 @@ export default function HomePage() {
     };
 
     fetch("/api/config")
-      .then((r) => r.json())
+      .then((r) => safeFetchJson<{ hasServerApiKey?: boolean; defaultModel?: string }>(r))
       .then((data) => {
         if (!active) return;
         hydrateFromStorage();
@@ -193,7 +194,7 @@ export default function HomePage() {
         }),
       });
 
-      const data = await res.json();
+      const data = await safeFetchJson<{ report?: WritingGradeReport; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || "批改失敗，請檢查 API Key 或網絡。");
       }
